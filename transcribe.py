@@ -397,7 +397,7 @@ def main() -> None:
     use_llm = not args.no_llm
 
     if use_llm and not os.environ.get("GEMINI_API_KEY"):
-        sys.exit("缺少 GEMINI_API_KEY（可寫在 .env，範例見 .env.example）。")
+        sys.exit("缺少 GEMINI_API_KEY（可寫在 .env，範例見 env.example）。")
 
     if args.audio:
         check_gpu_environment()
