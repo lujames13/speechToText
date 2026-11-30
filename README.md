@@ -74,7 +74,7 @@ uv run transcribe.py --from-raw output/raw/interview.segments.json
 | --- | --- |
 | `--speakers N` | 指定說話者人數（傳給 pyannote 的 `min_speakers = max_speakers = N`）。不給則自動判斷 |
 | `--no-diarize` | 跳過說話者分離，`speaker` 全為 `null` |
-| `--diarize-model REPO` | 改用其他 pyannote 模型，例如 `pyannote/speaker-diarization-3.1` |
+| `--diarize-model REPO` | 改用其他 pyannote 模型。僅支援預設值（community-1）與 `pyannote/speaker-diarization-3.1`；其他模型不會預先檢查 Hugging Face 存取權 |
 | `--no-llm` | 只做 STT，不呼叫 Gemini |
 | `--from-raw PATH` | 跳過 STT。接受 `.segments.json`，也接受舊版 `[start --> end] text` 格式的 `.txt`（說話者為空） |
 | `--date YYYY-MM-DD` | 面試日期（Gemini 表單的預設值） |

@@ -37,7 +37,8 @@ LANGUAGE = "zh"
 INITIAL_PROMPT = "以下是繁體中文的對話逐字稿，包含常見的標點符號。"
 # 16 peaked at ~11.8 of 12 GB on the 4070 with an 83 min recording; 8 leaves
 # headroom. Override via env (lower on OOM, higher if VRAM is free).
-BATCH_SIZE = int(os.environ.get("WHISPERX_BATCH_SIZE", 8))
+# Parsed lazily by get_batch_size(), only on the STT path.
+DEFAULT_BATCH_SIZE = 8
 # Speaker runs shorter than this, sandwiched by the same other speaker, are
 # treated as alignment jitter and merged back (see split_by_speaker).
 MIN_TURN_SECONDS = 0.5
@@ -47,6 +48,8 @@ DEFAULT_DIARIZE_MODEL = "pyannote/speaker-diarization-community-1"
 # Gated sub-models a pipeline loads, so the preflight catches them too.
 # pyannote-audio 4's SpeakerDiarization defaults its PLDA to community-1 and
 # the 3.1 config doesn't override it, so community-1 is needed in every case.
+# Supported --diarize-model values: the default (community-1) and 3.1 only; any
+# other model is loaded as-is but its gated sub-models are not preflighted.
 DIARIZE_EXTRA_REPOS = {"pyannote/speaker-diarization-3.1": ("pyannote/segmentation-3.0",)}
 
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
@@ -82,6 +85,20 @@ class Segment:
     text: str
 
 
+def get_batch_size() -> int:
+    """Read WHISPERX_BATCH_SIZE; exit with a clear message if it is invalid."""
+    raw = os.environ.get("WHISPERX_BATCH_SIZE")
+    if raw is None:
+        return DEFAULT_BATCH_SIZE
+    try:
+        n = int(raw)
+    except ValueError:
+        n = 0
+    if n < 1:
+        sys.exit(f"WHISPERX_BATCH_SIZE 必須是 >= 1 的整數，目前是 {raw!r}。")
+    return n
+
+
 def _positive_int(value: str) -> int:
     n = int(value)
     if n < 1:
@@ -105,7 +122,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--no-diarize", action="store_true", help="不做說話者分離（不需要 HF_TOKEN）")
     parser.add_argument(
         "--diarize-model", metavar="HF_REPO",
-        help="pyannote 模型（預設用 whisperx 的預設值；例：pyannote/speaker-diarization-3.1）",
+        help="pyannote 模型（預設 community-1；僅支援預設值與 pyannote/speaker-diarization-3.1，其他模型不會預先檢查存取權）",
     )
     args = parser.parse_args(argv)
 
@@ -229,7 +246,11 @@ def stage(name: str):
     """Print wall time for one pipeline stage."""
     print(f"[{name}] 開始...")
     t0 = time.perf_counter()
-    yield
+    try:
+        yield
+    except BaseException:
+        print(f"[{name}] 失敗，中止於 {time.perf_counter() - t0:.1f} 秒")
+        raise
     print(f"[{name}] 完成，耗時 {time.perf_counter() - t0:.1f} 秒")
 
 
@@ -254,6 +275,7 @@ def run_whisperx(
     speakers: int | None = None,
     diarize: bool = True,
     diarize_model: str | None = None,
+    batch_size: int = DEFAULT_BATCH_SIZE,
 ) -> list[Segment]:
     """Transcribe, align and (optionally) diarize one file on the GPU."""
     import whisperx
@@ -268,7 +290,7 @@ def run_whisperx(
         # without a system package.
         audio = decode_audio(str(audio_path), sampling_rate=16000)
         print(f"音訊長度 {len(audio) / 16000 / 60:.1f} 分鐘")
-        print(f"載入模型 {MODEL_SIZE}（device={device}, compute_type=float16, batch_size={BATCH_SIZE}）")
+        print(f"載入模型 {MODEL_SIZE}（device={device}, compute_type=float16, batch_size={batch_size}）")
         model = whisperx.load_model(
             MODEL_SIZE,
             device,
@@ -278,7 +300,7 @@ def run_whisperx(
         )
 
     with stage("transcribe"):
-        result = model.transcribe(audio, batch_size=BATCH_SIZE, language=LANGUAGE)
+        result = model.transcribe(audio, batch_size=batch_size, language=LANGUAGE)
         del model
         _free_gpu()
 
@@ -721,12 +743,15 @@ def main() -> None:
             "缺少 HF_TOKEN（說話者分離需要；可寫在 .env，範例見 env.example，"
             "申請方式見 README）。或加 --no-diarize 略過說話者分離。"
         )
-    if args.audio and not args.no_diarize:
-        check_diarize_access(args.diarize_model or DEFAULT_DIARIZE_MODEL, os.environ["HF_TOKEN"])
+    batch_size = get_batch_size() if args.audio else None
 
     if args.audio:
-        check_gpu_environment()
+        # Re-execs the process on first run; preflights below run only in the
+        # final process so they are not repeated.
         configure_cuda_library_path()
+        if not args.no_diarize:
+            check_diarize_access(args.diarize_model or DEFAULT_DIARIZE_MODEL, os.environ["HF_TOKEN"])
+        check_gpu_environment()
 
     if use_llm:
         print("注意：逐字稿與 JD 將送至 Google Gemini API。")
@@ -745,6 +770,7 @@ def main() -> None:
             speakers=args.speakers,
             diarize=not args.no_diarize,
             diarize_model=args.diarize_model,
+            batch_size=batch_size,
         )
         with stage("write"):
             raw_path, view_path = write_segments(segments, args.audio.stem)

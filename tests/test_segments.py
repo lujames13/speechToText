@@ -393,3 +393,88 @@ def test_transcribe_module_does_not_import_heavy_deps():
     )
     root = Path(transcribe.__file__).parent
     subprocess.run([sys.executable, "-c", code], cwd=root, check=True)
+
+
+# --- #11 cleanup nits -------------------------------------------------------
+
+
+def test_import_ignores_bad_batch_size(monkeypatch):
+    import importlib
+
+    monkeypatch.setenv("WHISPERX_BATCH_SIZE", "not-an-int")
+    importlib.reload(transcribe)  # must not raise
+
+
+@pytest.mark.parametrize("bad", ["not-an-int", "0", "-3", ""])
+def test_get_batch_size_bad_value_exits_clearly(monkeypatch, bad):
+    monkeypatch.setenv("WHISPERX_BATCH_SIZE", bad)
+    with pytest.raises(SystemExit) as e:
+        transcribe.get_batch_size()
+    assert "WHISPERX_BATCH_SIZE" in str(e.value)
+
+
+def test_get_batch_size_default_and_override(monkeypatch):
+    monkeypatch.delenv("WHISPERX_BATCH_SIZE", raising=False)
+    assert transcribe.get_batch_size() == transcribe.DEFAULT_BATCH_SIZE
+    monkeypatch.setenv("WHISPERX_BATCH_SIZE", "4")
+    assert transcribe.get_batch_size() == 4
+
+
+def test_stage_reports_failure_with_elapsed(capsys):
+    with pytest.raises(RuntimeError):
+        with transcribe.stage("boom"):
+            raise RuntimeError("x")
+    out = capsys.readouterr().out
+    assert "[boom] 開始" in out
+    assert "[boom] 失敗" in out and "秒" in out
+    assert "完成" not in out
+
+
+def test_stage_success_keeps_done_line(capsys):
+    with transcribe.stage("ok"):
+        pass
+    assert "[ok] 完成，耗時" in capsys.readouterr().out
+
+
+def _stub_main(monkeypatch, tmp_path, argv, calls):
+    audio = tmp_path / "a.mp3"
+    audio.write_bytes(b"")
+    monkeypatch.setattr(sys, "argv", ["transcribe.py", str(audio), *argv])
+    monkeypatch.setenv("HF_TOKEN", "fake")
+    monkeypatch.setenv("GEMINI_API_KEY", "fake")
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: None)
+    monkeypatch.setattr(transcribe, "configure_cuda_library_path", lambda: calls.append("cuda"))
+    monkeypatch.setattr(transcribe, "check_diarize_access", lambda *a: calls.append("hf"))
+    monkeypatch.setattr(transcribe, "check_gpu_environment", lambda: calls.append("gpu"))
+    monkeypatch.setattr(transcribe, "run_whisperx", lambda *a, **k: [])
+    monkeypatch.setattr(transcribe, "write_segments", lambda *a: (tmp_path / "r", tmp_path / "v"))
+
+
+def test_preflights_run_after_cuda_reexec_hook(monkeypatch, tmp_path):
+    calls: list[str] = []
+    _stub_main(monkeypatch, tmp_path, ["--no-llm"], calls)
+    transcribe.main()
+    assert calls == ["cuda", "hf", "gpu"]  # re-exec happens before preflights
+
+
+def test_no_diarize_skips_hf_preflight(monkeypatch, tmp_path):
+    calls: list[str] = []
+    _stub_main(monkeypatch, tmp_path, ["--no-llm", "--no-diarize"], calls)
+    transcribe.main()
+    assert calls == ["cuda", "gpu"]
+
+
+def test_bad_batch_size_exits_before_preflights(monkeypatch, tmp_path):
+    calls: list[str] = []
+    _stub_main(monkeypatch, tmp_path, ["--no-llm"], calls)
+    monkeypatch.setenv("WHISPERX_BATCH_SIZE", "nope")
+    with pytest.raises(SystemExit):
+        transcribe.main()
+    assert calls == []
+
+
+def test_diarize_extra_repos_covers_supported_alternates():
+    # Supported: default (community-1) and 3.1 only (see README / --help).
+    assert transcribe.DIARIZE_EXTRA_REPOS == {
+        "pyannote/speaker-diarization-3.1": ("pyannote/segmentation-3.0",)
+    }
