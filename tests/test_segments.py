@@ -242,8 +242,7 @@ def test_load_legacy_txt(tmp_path):
         Segment(0, 7.0, 9.5, None, "你好"),
         Segment(1, 65.2, 70.0, None, "第二段"),
     ]
-    # Same compact lines Step A got from the old _segment_lines().
-    assert segments_to_lines(segs) == ["[00:07] 你好", "[01:05] 第二段"]
+    assert segments_to_lines(segs) == ["0 | 00:07 | (無) | 你好", "1 | 01:05 | (無) | 第二段"]
 
 
 def test_load_rejects_speaker_view_txt(in_tmp):
@@ -263,8 +262,10 @@ def test_load_rejects_unknown_suffix(tmp_path):
 # --- helpers ----------------------------------------------------------------
 
 
-def test_segments_to_lines_has_no_speaker_labels():
-    assert segments_to_lines(_sample()) == ["[00:00] 請自我介紹。", "[00:02] 我是軟體工程師。", "[00:10] 嗯。"]
+def test_segments_to_lines_has_id_time_speaker():
+    lines = segments_to_lines(_sample())
+    assert [l.split(" | ")[0] for l in lines] == ["0", "1", "2"]
+    assert lines[0].startswith("0 | 00:00 | SPEAKER_")
 
 
 def test_speaker_kwargs():

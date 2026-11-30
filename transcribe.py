@@ -1,7 +1,7 @@
 """Transcribe an interview recording and turn it into a speaker-labelled Q&A script.
 
 Pipeline: WhisperX (GPU: transcribe -> align -> pyannote diarization)
--> output/raw/<stem>.segments.json (+ .txt view) -> Gemini -> Q&A .md.
+-> output/raw/<stem>.segments.json (+ .txt view) -> Gemini labels -> Q&A .md (code-assembled).
 
     uv run transcribe.py records/foo.mp3                    # STT + Q&A (asks for JD)
     uv run transcribe.py records/foo.mp3 --no-llm --speakers 2   # STT only
@@ -23,7 +23,7 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime
 from pathlib import Path
 
@@ -50,12 +50,9 @@ DEFAULT_DIARIZE_MODEL = "pyannote/speaker-diarization-community-1"
 DIARIZE_EXTRA_REPOS = {"pyannote/speaker-diarization-3.1": ("pyannote/segmentation-3.0",)}
 
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
-# Step A rewrites the whole transcript, so the output limit (not the input) is
-# the bottleneck. Conservative until measured on a real recording.
-MAX_SINGLE_PASS_TOKENS = int(os.environ.get("MAX_SINGLE_PASS_TOKENS", 40_000))
-CHUNK_SEGMENTS = int(os.environ.get("CHUNK_SEGMENTS", 400))
-CHUNK_OVERLAP = 15  # segments of read-only context shown before each chunk
-PREV_TAIL_CHARS = 3000  # tail of the previous chunk's output, for speaker state
+# Step A is label-only (small JSON out), so only the *input* size matters. There
+# is no chunking: over this limit we abort with the token count.
+MAX_SINGLE_PASS_TOKENS = int(os.environ.get("MAX_SINGLE_PASS_TOKENS", 200_000))
 
 JD_MARKER = "----- 以下貼上 JD -----"
 
@@ -68,6 +65,7 @@ VIEW_SPEAKER_RE = re.compile(r"^\[\d+(?:\.\d+)? --> \d+(?:\.\d+)?\] SPEAKER_\w+:
 @dataclass
 class InterviewMeta:
     company: str
+    role: str
     round: str
     date: date
     jd: str
@@ -97,6 +95,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--from-raw", type=Path, metavar="PATH",
         help=f"跳過 STT，直接用既有逐字稿（{SEGMENTS_SUFFIX}，或舊版 [start --> end] .txt）",
     )
+    parser.add_argument(
+        "--out", type=Path, metavar="DIR",
+        help=f"問答稿輸出資料夾（預設 {CLEANED_DIR}；可指到 Obsidian vault 的 Interviews/）",
+    )
+    parser.add_argument(
+        "--swap", action="store_true",
+        help="LLM 判斷完角色後，把 candidate 與 interviewer 對調（只換這兩個角色）",
+    )
+    parser.add_argument(
+        "--fix-asr", action="store_true",
+        help="額外呼叫一次 LLM 建議術語修正（find/replace 清單，由程式套用）",
+    )
     parser.add_argument("--date", type=date.fromisoformat, metavar="YYYY-MM-DD", help="面試日期")
     parser.add_argument(
         "--speakers", type=_positive_int, metavar="N",
@@ -109,6 +119,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     args = parser.parse_args(argv)
 
+    if args.no_llm and (args.out or args.swap or args.fix_asr):
+        parser.error("--out / --swap / --fix-asr 屬於 LLM 步驟，不能搭配 --no-llm")
     if args.from_raw and args.no_llm:
         parser.error("--no-llm 與 --from-raw 不能同時使用（兩者都沒有事可做）")
     if args.from_raw and args.audio:
@@ -513,15 +525,16 @@ def prompt_meta(default_date: date) -> InterviewMeta:
         "w", suffix=".md", prefix="jd_", delete=False, encoding="utf-8"
     ) as f:
         f.write(
-            "# 填寫公司、輪次、日期，並把 JD 貼在分隔線之後；存檔並關閉編輯器即可繼續。\n"
+            "# 填寫公司、職稱、輪次、日期，並把 JD 貼在分隔線之後；存檔並關閉編輯器即可繼續。\n"
             "公司：\n"
+            "職稱：\n"
             "輪次：一面\n"
             f"日期：{default_date.isoformat()}\n"
             f"{JD_MARKER}\n"
         )
         tmp_path = Path(f.name)
     try:
-        input(f"按 Enter 以 {editor} 開啟編輯畫面（填公司、輪次、日期並貼上 JD）...")
+        input(f"按 Enter 以 {editor} 開啟編輯畫面（填公司、職稱、輪次、日期並貼上 JD）...")
         result = subprocess.run([*shlex.split(editor), str(tmp_path)])
         if result.returncode != 0:
             sys.exit(f"編輯器異常結束（exit {result.returncode}），已中止。")
@@ -547,13 +560,16 @@ def _parse_meta_file(content: str, default_date: date) -> InterviewMeta:
         interview_date = date.fromisoformat(fields["日期"]) if fields.get("日期") else default_date
     except ValueError:
         sys.exit(f"日期格式需為 YYYY-MM-DD: {fields['日期']}")
+    role = fields.get("職稱", "")
+    if not role:
+        sys.exit("職稱不能為空，已中止。")
     jd = jd.strip()
     if not jd:
         sys.exit("JD 是空的，已中止。")
 
-    print(f"已收到：{company} {fields.get('輪次') or '一面'} {interview_date}；"
+    print(f"已收到：{company} {role} {fields.get('輪次') or '一面'} {interview_date}；"
           f"JD {len(jd.splitlines())} 行，最後一行：{jd.splitlines()[-1][:40]}")
-    return InterviewMeta(company, fields.get("輪次") or "一面", interview_date, jd)
+    return InterviewMeta(company, role, fields.get("輪次") or "一面", interview_date, jd)
 
 
 # --- LLM --------------------------------------------------------------------
@@ -612,7 +628,80 @@ def count_llm_tokens(text: str) -> int:
     return _get_client().models.count_tokens(model=_gemini_model(), contents=text).total_tokens
 
 
-# --- Step A: Q&A transcript -------------------------------------------------
+# --- Step A: label-only Q&A assembly ------------------------------------------
+# Gemini only labels (speaker roles + section ranges as JSON). The markdown is
+# assembled here from the original Segment.text, so the candidate's words are
+# verbatim by construction; check_invariant() verifies it on the rendered body.
+
+CANDIDATE = "candidate"
+PRIMARY_INTERVIEWER = "interviewer"
+SECTION_KINDS = ("opening", "question", "closing")
+ROLE_RE = re.compile(r"^(candidate|interviewer(_[A-Z])?)$")
+TURN_RE = re.compile(r"^\*\*(.+?)\*\*：(.*)$")
+# Above this share of overridden segments (with diarization present) the
+# speaker mapping is wrong and the model is patching around it.
+OVERRIDE_MAX_RATIO = 0.2
+ASR_MAX_REPLACEMENTS = 50
+ASR_MAX_LEN = 40
+UNSAFE_FILENAME_RE = re.compile(r'[\\/:*?"<>|\s]+')
+
+
+class LabelError(ValueError):
+    """The LLM's labels are unusable (bad JSON, gaps in coverage, ...)."""
+
+
+class InvariantError(RuntimeError):
+    """The rendered note does not contain exactly the input text."""
+
+
+@dataclass
+class Section:
+    kind: str
+    title: str
+    first_seg: int
+    last_seg: int
+
+
+@dataclass
+class Labels:
+    speaker_roles: dict[str, str]
+    overrides: dict[int, str]
+    sections: list[Section]
+
+
+@dataclass
+class RenderedSection:
+    section: Section
+    start: float
+    turns: list[tuple[str, str]]  # (role, text)
+
+
+def _obj_array(**props: dict) -> dict:
+    return {
+        "type": "ARRAY",
+        "items": {"type": "OBJECT", "properties": props, "required": list(props)},
+    }
+
+
+_STR = {"type": "STRING"}
+_INT = {"type": "INTEGER"}
+LABEL_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "speaker_roles": _obj_array(speaker=_STR, role=_STR),
+        "segment_overrides": _obj_array(id=_INT, role=_STR),
+        "sections": _obj_array(
+            kind={"type": "STRING", "enum": list(SECTION_KINDS)},
+            title=_STR, first_seg=_INT, last_seg=_INT,
+        ),
+    },
+    "required": ["speaker_roles", "sections"],
+}
+ASR_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {"replacements": _obj_array(find=_STR, replace=_STR)},
+    "required": ["replacements"],
+}
 
 
 def _fmt_ts(seconds: float) -> str:
@@ -620,88 +709,406 @@ def _fmt_ts(seconds: float) -> str:
     return f"{m:02d}:{s:02d}"
 
 
+def _fmt_duration(seconds: float) -> str:
+    h, rem = divmod(int(seconds), 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def _one_line(text: str) -> str:
+    return re.sub(r"\s*[\r\n]+\s*", " ", text).strip()
+
+
 def segments_to_lines(segments: list[Segment]) -> list[str]:
-    """Segments -> compact '[00:07] text' lines for Step A (no speaker labels; see #5)."""
-    return [f"[{_fmt_ts(s.start)}] {s.text}" for s in segments]
-
-
-def _user_prompt(
-    meta: InterviewMeta,
-    core: list[str],
-    context: list[str] | None = None,
-    prev_tail: str | None = None,
-) -> str:
-    parts = [
-        f"公司：{meta.company}\n輪次：{meta.round}",
-        f"<jd>\n{meta.jd}\n</jd>",
+    """Segments -> 'id | mm:ss | SPEAKER_00 | text' lines for the labelling call."""
+    return [
+        f"{s.id} | {_fmt_ts(s.start)} | {s.speaker or '(無)'} | {_one_line(s.text)}"
+        for s in segments
     ]
-    if prev_tail:
-        parts.append(
-            "這份逐字稿分段處理。以下是上一段輸出的結尾，請沿用其中的說話者標註，"
-            "若最後一題尚未結束就直接接續，不要重複標題；新題目的編號接續上一段。\n"
-            f"<previous_output_tail>\n{prev_tail}\n</previous_output_tail>"
+
+
+def _user_prompt(meta: InterviewMeta, segments: list[Segment]) -> str:
+    has_speakers = any(s.speaker for s in segments)
+    note = (
+        "" if has_speakers
+        else "\n注意：這份逐字稿沒有說話者標註（speaker 為 (無)），請用 segment_overrides 逐段指定角色。"
+    )
+    return (
+        f"公司：{meta.company}\n職稱：{meta.role}\n輪次：{meta.round}\n\n"
+        f"<jd>\n{meta.jd}\n</jd>\n\n"
+        f"逐字稿格式：id | 時間 | 說話者 | 文字{note}\n"
+        "<segments>\n" + "\n".join(segments_to_lines(segments)) + "\n</segments>"
+    )
+
+
+def _items(data: dict, key: str, required: bool) -> list[dict]:
+    value = data.get(key)
+    if value is None and not required:
+        return []
+    if not isinstance(value, list) or not all(isinstance(i, dict) for i in value):
+        raise LabelError(f"{key} 必須是 object 的 list")
+    return value
+
+
+def _valid_role(role) -> bool:
+    return isinstance(role, str) and ROLE_RE.match(role) is not None
+
+
+def parse_labels(text: str, segments: list[Segment]) -> Labels:
+    """Parse and validate the LLM's JSON. Raises LabelError on any problem."""
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise LabelError(f"回應不是合法 JSON: {e}") from e
+    if not isinstance(data, dict):
+        raise LabelError("回應最外層必須是 object")
+
+    index = {s.id: i for i, s in enumerate(segments)}
+    speakers = {s.speaker for s in segments if s.speaker}
+
+    roles: dict[str, str] = {}
+    for item in _items(data, "speaker_roles", required=False):
+        if not isinstance(item.get("speaker"), str) or not _valid_role(item.get("role")):
+            raise LabelError(f"speaker_roles 項目不合法: {item}")
+        roles[item["speaker"]] = item["role"]
+    unmapped = sorted(speakers - roles.keys())
+    if unmapped:
+        raise LabelError(f"這些說話者沒有指定角色: {', '.join(unmapped)}")
+
+    overrides: dict[int, str] = {}
+    for item in _items(data, "segment_overrides", required=False):
+        sid = item.get("id")
+        if not isinstance(sid, int) or isinstance(sid, bool) or sid not in index:
+            raise LabelError(f"segment_overrides 的 id 不存在: {sid}")
+        if not _valid_role(item.get("role")):
+            raise LabelError(f"segment_overrides 的角色不合法: {item}")
+        overrides[sid] = item["role"]
+    missing = [s.id for s in segments if s.speaker is None and s.id not in overrides]
+    if missing:
+        raise LabelError(f"沒有說話者的段落必須用 segment_overrides 指定角色，缺: {missing[:10]}")
+    if speakers and len(overrides) > OVERRIDE_MAX_RATIO * len(segments):
+        raise LabelError(
+            f"segment_overrides 佔 {len(overrides)}/{len(segments)} 段，超過 "
+            f"{OVERRIDE_MAX_RATIO:.0%}；說話者對應很可能是錯的，請重新判斷 speaker_roles"
         )
-    if context:
-        parts.append(
-            "以下是已處理過的前文，僅供判斷說話者與語境，不要輸出：\n"
-            "<context_only>\n" + "\n".join(context) + "\n</context_only>"
+
+    sections: list[Section] = []
+    for item in _items(data, "sections", required=True):
+        ok = (
+            item.get("kind") in SECTION_KINDS
+            and isinstance(item.get("title"), str)
+            and all(
+                isinstance(item.get(k), int) and not isinstance(item.get(k), bool)
+                for k in ("first_seg", "last_seg")
+            )
         )
-    parts.append("請整理以下逐字稿：\n<transcript>\n" + "\n".join(core) + "\n</transcript>")
-    return "\n\n".join(parts)
+        if not ok:
+            raise LabelError(f"sections 項目不合法: {item}")
+        sections.append(Section(item["kind"], item["title"], item["first_seg"], item["last_seg"]))
+    _validate_coverage(sections, segments, index)
+
+    if CANDIDATE not in {overrides.get(s.id) or roles.get(s.speaker) for s in segments}:
+        raise LabelError("沒有任何段落被判定為 candidate")
+    return Labels(roles, overrides, sections)
 
 
-def chunk_segments(lines: list[str], size: int, overlap: int) -> list[tuple[list[str], list[str]]]:
-    """Split into (context, core) pairs. Context is read-only overlap before core."""
-    chunks = []
-    for start in range(0, len(lines), size):
-        chunks.append((lines[max(0, start - overlap):start], lines[start:start + size]))
-    return chunks
+def _validate_coverage(sections: list[Section], segments: list[Segment], index: dict[int, int]) -> None:
+    """Sections must tile the segments: in order, no gaps, no overlaps."""
+    if not sections:
+        raise LabelError("sections 是空的")
+    expected = 0
+    for sec in sections:
+        for sid in (sec.first_seg, sec.last_seg):
+            if sid not in index:
+                raise LabelError(f"section 的段落 id 不存在: {sid}")
+        a, b = index[sec.first_seg], index[sec.last_seg]
+        if b < a:
+            raise LabelError(f"section {sec.first_seg}–{sec.last_seg} 範圍顛倒")
+        if a != expected:
+            kind = "重疊" if a < expected else "缺漏"
+            raise LabelError(
+                f"section 範圍{kind}：預期從 id {segments[expected].id if expected < len(segments) else '（結尾）'} 開始，"
+                f"實際從 {sec.first_seg} 開始"
+            )
+        expected = b + 1
+    if expected != len(segments):
+        raise LabelError(f"sections 沒有涵蓋到最後一段（最後涵蓋到 id {segments[expected - 1].id}）")
 
 
-def _build_qa_chunked(system: str, meta: InterviewMeta, lines: list[str], size: int) -> str:
-    chunks = chunk_segments(lines, size, CHUNK_OVERLAP)
-    print(f"分批處理：{len(chunks)} 批（每批 {size} 段）")
-    outputs: list[str] = []
-    for i, (context, core) in enumerate(chunks, 1):
-        print(f"  Step A 第 {i}/{len(chunks)} 批...")
-        prev_tail = outputs[-1][-PREV_TAIL_CHARS:] if outputs else None
-        result = _call_step_a(system, _user_prompt(meta, core, context, prev_tail))
-        if result.truncated:
-            if size <= 20:
-                sys.exit("單批已很小仍被截斷，已中止，請檢查 prompt 或模型設定。")
-            print(f"  第 {i} 批輸出被截斷，改用較小的批次重新處理整份。")
-            return _build_qa_chunked(system, meta, lines, size // 2)
-        outputs.append(result.text.strip())
-    return "\n\n".join(outputs)
-
-
-def _call_step_a(system: str, user: str) -> LlmResult:
-    return call_llm(system, user, thinking_level="medium")
-
-
-def build_qa_transcript(lines: list[str], meta: InterviewMeta) -> str:
-    system = (PROMPTS_DIR / "qa_transcript.md").read_text(encoding="utf-8")
-    if not lines:
+def label_segments(segments: list[Segment], meta: InterviewMeta) -> Labels:
+    """One label-only LLM call (plus one retry that shows the validation error)."""
+    if not segments:
         sys.exit("逐字稿中沒有可用的段落。")
-
-    user = _user_prompt(meta, lines)
+    system = (PROMPTS_DIR / "qa_transcript.md").read_text(encoding="utf-8")
+    user = _user_prompt(meta, segments)
     tokens = count_llm_tokens(system + user)
-    print(f"Step A 輸入約 {tokens} tokens（單次上限 {MAX_SINGLE_PASS_TOKENS}）")
+    print(f"Step A 輸入約 {tokens} tokens（上限 {MAX_SINGLE_PASS_TOKENS}）")
+    if tokens > MAX_SINGLE_PASS_TOKENS:
+        sys.exit(
+            f"逐字稿太長：約 {tokens} tokens，超過單次上限 {MAX_SINGLE_PASS_TOKENS}。"
+            "已中止（不分批）；若確定模型吃得下，可調高環境變數 MAX_SINGLE_PASS_TOKENS。"
+        )
 
-    if tokens <= MAX_SINGLE_PASS_TOKENS:
-        result = _call_step_a(system, user)
-        if not result.truncated:
-            return result.text.strip()
-        print("單次輸出被截斷，改用分批處理。")
-    return _build_qa_chunked(system, meta, lines, CHUNK_SEGMENTS)
+    error = None
+    for attempt in (1, 2):
+        prompt = user if error is None else (
+            f"{user}\n\n你上一次的輸出無法使用：{error}\n請修正後重新輸出完整的 JSON。"
+        )
+        result = call_llm(system, prompt, thinking_level="medium", schema=LABEL_SCHEMA)
+        if result.truncated:
+            sys.exit("LLM 輸出被截斷，已中止。")
+        try:
+            labels = parse_labels(result.text, segments)
+            break
+        except LabelError as e:
+            error = str(e)
+            print(f"標註驗證失敗（第 {attempt} 次）: {error}")
+    else:
+        sys.exit(f"標註兩次都驗證失敗，已中止且未寫入任何檔案。最後的錯誤: {error}")
+
+    if labels.overrides:
+        print(f"segment_overrides: {len(labels.overrides)} 段（id: {sorted(labels.overrides)}）")
+    return labels
 
 
-def write_qa_file(raw_path: Path, meta: InterviewMeta, body: str) -> Path:
-    CLEANED_DIR.mkdir(parents=True, exist_ok=True)
-    out_path = CLEANED_DIR / f"{_raw_stem(raw_path)}_qa.md"
-    header = f"# {meta.company} {meta.round}（{meta.date.isoformat()}）面試問答整理\n\n"
-    out_path.write_text(header + body + "\n", encoding="utf-8")
-    return out_path
+def resolve_roles(segments: list[Segment], labels: Labels, swap: bool = False) -> list[str]:
+    """Effective role per segment. --swap flips candidate <-> primary interviewer only."""
+    roles = [
+        labels.overrides.get(s.id) or labels.speaker_roles[s.speaker]
+        for s in segments
+    ]
+    if swap:
+        flip = {CANDIDATE: PRIMARY_INTERVIEWER, PRIMARY_INTERVIEWER: CANDIDATE}
+        roles = [flip.get(r, r) for r in roles]
+        if CANDIDATE not in roles:
+            raise LabelError("--swap 之後沒有任何 candidate 段落（沒有 interviewer 可交換）")
+    return roles
+
+
+def role_label(role: str) -> str:
+    if role == CANDIDATE:
+        return "我"
+    return "面試官" + (role[-1] if "_" in role else "")
+
+
+def _join_texts(parts: list[str]) -> str:
+    out = ""
+    for p in parts:
+        p = _one_line(p)
+        if out and p and out[-1].isascii() and out[-1].isalnum() and p[0].isascii() and p[0].isalnum():
+            out += " "
+        out += p
+    return out
+
+
+def assemble_sections(
+    segments: list[Segment], roles: list[str], sections: list[Section]
+) -> list[RenderedSection]:
+    index = {s.id: i for i, s in enumerate(segments)}
+    rendered = []
+    for sec in sections:
+        a, b = index[sec.first_seg], index[sec.last_seg]
+        groups: list[tuple[str, list[str]]] = []
+        for i in range(a, b + 1):
+            if groups and groups[-1][0] == roles[i]:
+                groups[-1][1].append(segments[i].text)
+            else:
+                groups.append((roles[i], [segments[i].text]))
+        rendered.append(
+            RenderedSection(sec, segments[a].start, [(r, _join_texts(t)) for r, t in groups])
+        )
+    return rendered
+
+
+def _clean_title(title: str) -> str:
+    return re.sub(r"\s+", " ", title.replace("`", "'")).strip() or "（未命名）"
+
+
+def render_body(rendered: list[RenderedSection]) -> str:
+    blocks = []
+    q = 0
+    for rs in rendered:
+        kind = rs.section.kind
+        if kind == "opening":
+            heading = "### 開場"
+        elif kind == "closing":
+            heading = "### 結尾"
+        else:
+            q += 1
+            heading = f"### Q{q} {_clean_title(rs.section.title)} `t={_fmt_ts(rs.start)}`"
+        lines = [heading] + [f"**{role_label(r)}**：{t}" for r, t in rs.turns]
+        blocks.append("\n\n".join(lines))
+    return "\n\n".join(blocks)
+
+
+def _squash(text: str) -> str:
+    return re.sub(r"\s+", "", text)
+
+
+def check_invariant(segments: list[Segment], roles: list[str], body: str) -> None:
+    """Parse the rendered markdown back and require it to equal the input text.
+
+    Drops '### ' headings, strips each '**label**：' prefix, ignores whitespace.
+    Compared both as one stream (order) and per role (a mislabelled turn can't hide).
+    """
+    parsed: list[tuple[str, str]] = []
+    for line in body.splitlines():
+        if not line.strip() or line.startswith("### "):
+            continue
+        m = TURN_RE.match(line)
+        if not m:
+            raise InvariantError(f"無法解析的輸出行: {line[:40]!r}")
+        parsed.append((m.group(1), m.group(2)))
+
+    want = _squash("".join(s.text for s in segments))
+    got = _squash("".join(t for _, t in parsed))
+    if want != got:
+        raise InvariantError(f"輸出文字與輸入不一致（輸入 {len(want)} 字、輸出 {len(got)} 字）")
+
+    want_by: dict[str, str] = {}
+    for s, r in zip(segments, roles):
+        want_by[role_label(r)] = want_by.get(role_label(r), "") + _squash(s.text)
+    got_by: dict[str, str] = {}
+    for label, t in parsed:
+        got_by[label] = got_by.get(label, "") + _squash(t)
+    if want_by != got_by:
+        bad = sorted(k for k in want_by.keys() | got_by.keys() if want_by.get(k) != got_by.get(k))
+        raise InvariantError(f"各角色的文字與輸入不一致: {', '.join(bad)}")
+
+
+def assemble_markdown(segments: list[Segment], roles: list[str], sections: list[Section]) -> str:
+    body = render_body(assemble_sections(segments, roles, sections))
+    check_invariant(segments, roles, body)
+    return body
+
+
+# --- optional: --fix-asr --------------------------------------------------------
+
+
+def suggest_asr_fixes(segments: list[Segment], meta: InterviewMeta) -> list[dict]:
+    system = (PROMPTS_DIR / "asr_fix.md").read_text(encoding="utf-8")
+    user = (
+        f"<jd>\n{meta.jd}\n</jd>\n\n<transcript>\n"
+        + "\n".join(_one_line(s.text) for s in segments)
+        + "\n</transcript>"
+    )
+    result = call_llm(system, user, thinking_level="medium", schema=ASR_SCHEMA)
+    if result.truncated:
+        sys.exit("--fix-asr 的 LLM 輸出被截斷，已中止。")
+    try:
+        data = json.loads(result.text)
+        items = data["replacements"]
+        if not isinstance(items, list):
+            raise TypeError
+    except (json.JSONDecodeError, KeyError, TypeError):
+        sys.exit("--fix-asr 的回應格式錯誤，已中止。")
+    return [i for i in items if isinstance(i, dict)]
+
+
+def _find_pattern(find: str) -> re.Pattern:
+    if find.isascii():  # whole word only, case-sensitive: 'EKS' must not hit 'EKSX'
+        return re.compile(r"(?<!\w)" + re.escape(find) + r"(?!\w)", re.ASCII)
+    return re.compile(re.escape(find))
+
+
+def apply_asr_fixes(
+    segments: list[Segment], replacements: list[dict]
+) -> tuple[list[Segment], list[tuple[str, str, int]]]:
+    """Apply vetted find/replace pairs to segment text. Returns (segments, applied)."""
+    applied: list[tuple[str, str, int]] = []
+    texts = [s.text for s in segments]
+    seen: set[str] = set()
+    for item in replacements:
+        find, repl = item.get("find"), item.get("replace")
+        reason = None
+        if not isinstance(find, str) or not isinstance(repl, str):
+            reason = "格式錯誤"
+        elif len(applied) >= ASR_MAX_REPLACEMENTS:
+            reason = f"超過上限 {ASR_MAX_REPLACEMENTS} 筆"
+        elif len(find) < 2:
+            reason = "find 少於 2 個字元"
+        elif not repl.strip():
+            reason = "replace 是空的"
+        elif find == repl:
+            reason = "find 與 replace 相同"
+        elif len(find) > ASR_MAX_LEN or len(repl) > ASR_MAX_LEN:
+            reason = f"長度超過 {ASR_MAX_LEN}"
+        elif find in seen:
+            reason = "重複的 find"
+        else:
+            pat = _find_pattern(find)
+            count = 0
+            new_texts = []
+            for t in texts:
+                new, n = pat.subn(lambda _m: repl, t)
+                count += n
+                new_texts.append(new)
+            if count == 0:
+                reason = "逐字稿中找不到"
+            else:
+                texts = new_texts
+                seen.add(find)
+                applied.append((find, repl, count))
+        if reason:
+            print(f"--fix-asr 捨棄 {item!r}：{reason}")
+    fixed = [replace(s, text=t) for s, t in zip(segments, texts)]
+    return fixed, applied
+
+
+# --- output ---------------------------------------------------------------------
+
+
+def build_frontmatter(
+    meta: InterviewMeta, segments: list[Segment], source_audio: str, asr_fixes: int | None
+) -> str:
+    q = lambda v: json.dumps(v, ensure_ascii=False)  # noqa: E731 (valid YAML string)
+    lines = [
+        "---",
+        f"date: {meta.date.isoformat()}",
+        f"company: {q(meta.company)}",
+        f"role: {q(meta.role)}",
+        f"round: {q(meta.round)}",
+        f"duration: {q(_fmt_duration(max((s.end for s in segments), default=0.0)))}",
+        f"source_audio: {q(source_audio)}",
+    ]
+    if asr_fixes is not None:
+        lines.append(f"asr_fixes: {asr_fixes}")
+    return "\n".join(lines + ["---"])
+
+
+def output_path(meta: InterviewMeta, out_dir: Path) -> Path:
+    def safe(s: str) -> str:
+        return UNSAFE_FILENAME_RE.sub("-", s).strip("-.") or "unknown"
+
+    return out_dir / f"{meta.date.isoformat()}-{safe(meta.company)}-{safe(meta.role)}.md"
+
+
+def check_not_exists(path: Path) -> None:
+    if path.exists():
+        sys.exit(
+            f"{path} 已存在，不會覆寫。請先改名或移走舊檔，或用 --out 指定其他資料夾。"
+        )
+
+
+def make_note(
+    segments: list[Segment],
+    meta: InterviewMeta,
+    source_audio: str,
+    swap: bool = False,
+    fix_asr: bool = False,
+) -> str:
+    """Full note text (frontmatter + body). Raises LabelError / InvariantError."""
+    labels = label_segments(segments, meta)
+    roles = resolve_roles(segments, labels, swap)
+    asr_count = None
+    if fix_asr:
+        segments, applied = apply_asr_fixes(segments, suggest_asr_fixes(segments, meta))
+        asr_count = len(applied)
+        print(f"--fix-asr 已套用 {asr_count} 筆：")
+        for find, repl, n in applied:
+            print(f"  {find} → {repl}（{n} 處）")
+    body = assemble_markdown(segments, roles, labels.sections)
+    return build_frontmatter(meta, segments, source_audio, asr_count) + "\n\n" + body + "\n"
 
 
 # --- main -------------------------------------------------------------------
@@ -730,10 +1137,13 @@ def main() -> None:
 
     if use_llm:
         print("注意：逐字稿與 JD 將送至 Google Gemini API。")
+        out_dir = args.out or CLEANED_DIR
         default_date = (
             datetime.fromtimestamp(args.audio.stat().st_mtime).date() if args.audio else date.today()
         )
         meta = prompt_meta(args.date or default_date)
+        out_path = output_path(meta, out_dir)
+        check_not_exists(out_path)  # fail before STT / LLM spend
 
     if args.from_raw:
         raw_path = args.from_raw
@@ -755,8 +1165,15 @@ def main() -> None:
     if not use_llm:
         return
 
-    body = build_qa_transcript(segments_to_lines(segments), meta)
-    print(f"已輸出: {write_qa_file(raw_path, meta, body)}")
+    source_audio = args.audio.name if args.audio else _raw_stem(raw_path)
+    try:
+        note = make_note(segments, meta, source_audio, swap=args.swap, fix_asr=args.fix_asr)
+    except (LabelError, InvariantError) as e:
+        sys.exit(f"已中止，未寫入任何檔案: {e}")
+    check_not_exists(out_path)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _atomic_write(out_path, note)
+    print(f"已輸出: {out_path}")
 
 
 if __name__ == "__main__":
