@@ -26,17 +26,22 @@ done criteria; if something outside scope looks necessary, ask instead.
   needed, describe the exact diff in your report and the reviewer bot applies it.
 
 ## Reporting protocol
-Every comment that ends a run must end with exactly one status marker on its
-own line, after human-readable prose explaining it:
+Every comment that ends a run, including plan-only runs, must end with exactly
+one status marker as its final line, after human-readable prose explaining it.
+Nothing may follow the marker (no signature, no trailing links, no job-run
+link). A run that ends without a marker counts as a protocol violation.
 
-- `<!-- agent-status: plan-ready -->`: for every new issue, first post a plan
+Use this visible last line (the Action strips HTML comments, so
+`<!-- agent-status: ... -->` never reaches the reviewer bot):
+
+- `**Status:** plan-ready`: for every new issue, first post a plan
   (approach, files to touch, how you'll validate, risks/open questions) and
   stop. Don't implement until a comment says the plan is approved, unless the
   triggering comment explicitly says to skip planning.
-- `<!-- agent-status: done -->`: implementation finished. State the branch,
+- `**Status:** done`: implementation finished. State the branch,
   what changed, what you tested and how, and any checks James must run on real
   hardware.
-- `<!-- agent-status: needs-decision -->`: you need a choice from a human;
+- `**Status:** needs-decision`: you need a choice from a human;
   list the options and your recommendation.
-- `<!-- agent-status: blocked -->`: you can't proceed (missing access, tool
+- `**Status:** blocked`: you can't proceed (missing access, tool
   refused, failing environment); give the exact error.

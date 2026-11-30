@@ -69,7 +69,12 @@ jobs:
           STATUS=unknown
           if [ -n "$ID" ]; then
             BODY=$(gh api "repos/$REPO/issues/comments/$ID" --jq .body)
-            STATUS=$(printf '%s' "$BODY" | grep -oP '<!-- agent-status: \K[a-z-]+' | tail -1 || true)
+            # Prefer the visible last-line marker. HTML comments are stripped by
+            # the Claude Code Action, so keep the old form only as a fallback.
+            STATUS=$(printf '%s' "$BODY" | grep -oPi '\*\*Status:\*\*\s*\K[a-z-]+' | tail -1 || true)
+            if [ -z "$STATUS" ]; then
+              STATUS=$(printf '%s' "$BODY" | grep -oP '<!-- agent-status: \K[a-z-]+' | tail -1 || true)
+            fi
             STATUS=${STATUS:-unknown}
           fi
           [ "$OUTCOME" != "success" ] && STATUS=run-failed
