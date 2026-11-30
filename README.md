@@ -3,7 +3,7 @@
 把面試錄音轉成繁體中文逐字稿，並用聲紋分離標出說話者。
 
 流程：WhisperX（`large-v3` 轉錄 → wav2vec2 字級對齊 → pyannote 說話者分離，全部在本機 GPU 上跑）
-→ `output/raw/<檔名>.segments.json`。之後可選擇把逐字稿送到 Gemini 整理成問答稿（`output/cleaned/<檔名>_qa.md`）。
+→ `output/raw/<檔名>.segments.json`。之後可選擇把逐字稿送到 Gemini 整理成問答稿（`YYYY-MM-DD-<公司>-<職稱>.md`，預設在 `output/cleaned/`）。
 
 > 錄音（`records/`）與逐字稿（`output/`）是私人面試資料，已被 `.gitignore` 排除，請不要上傳或貼到 issue。
 
@@ -63,12 +63,17 @@ uv run transcribe.py records/interview.mp3 --no-llm
 # 不做說話者分離（不需要 HF_TOKEN）
 uv run transcribe.py records/interview.mp3 --no-llm --no-diarize
 
-# STT 後接 Gemini 問答整理（會開編輯器讓你填公司、輪次、日期、JD）
+# STT 後接 Gemini 問答整理（會開編輯器讓你填公司、職稱、輪次、日期、JD）
 uv run transcribe.py records/interview.mp3 --speakers 2
 
 # 跳過 STT，用既有逐字稿做 Gemini 問答整理
 uv run transcribe.py --from-raw output/raw/interview.segments.json
+
+# 輸出到 Obsidian vault；角色判反時加 --swap；順便修術語誤聽加 --fix-asr
+uv run transcribe.py --from-raw output/raw/interview.segments.json --out ~/vault/Interviews --swap --fix-asr
 ```
+
+Gemini 只負責**標註**（每個說話者的角色、每題的段落範圍，輸出為 JSON）；問答稿由程式用原始逐字稿的文字組裝，所以求職者的話逐字保留。組裝後程式會把輸出的 markdown 解析回來，與輸入文字比對（忽略空白），不一致就中止、不寫檔。標註不合法（段落有缺漏或重疊、說話者沒對應等）會帶著錯誤重試一次，仍失敗就中止。
 
 | 參數 | 說明 |
 | --- | --- |
@@ -77,6 +82,9 @@ uv run transcribe.py --from-raw output/raw/interview.segments.json
 | `--diarize-model REPO` | 改用其他 pyannote 模型，例如 `pyannote/speaker-diarization-3.1` |
 | `--no-llm` | 只做 STT，不呼叫 Gemini |
 | `--from-raw PATH` | 跳過 STT。接受 `.segments.json`，也接受舊版 `[start --> end] text` 格式的 `.txt`（說話者為空） |
+| `--out DIR` | 問答稿輸出資料夾（預設 `output/cleaned/`；可指到 vault 的 `Interviews/`）。同名檔案已存在時**不會覆寫**，直接中止 |
+| `--swap` | 角色判反時用：只把 `candidate` 與主要 `interviewer` 對調（有第二位面試官 `interviewer_B` 時，B 不動） |
+| `--fix-asr` | 預設關閉。多呼叫一次 LLM 取得術語修正清單（如 Kubernetes、Terraform），由程式套用：`find` 至少 2 字元、不等於 `replace`；英文 `find` 只比對整個單字（區分大小寫）。套用清單會印出，筆數記在 frontmatter 的 `asr_fixes` |
 | `--date YYYY-MM-DD` | 面試日期（Gemini 表單的預設值） |
 
 環境變數：
@@ -86,6 +94,7 @@ uv run transcribe.py --from-raw output/raw/interview.segments.json
 | `HF_TOKEN` | — | 說話者分離必要 |
 | `WHISPERX_BATCH_SIZE` | `8` | 轉錄批次大小。記憶體不足（CUDA OOM）時改成 `4`；顯示卡空閒時可改成 `16`，轉錄會比較快 |
 | `GEMINI_API_KEY` | — | 只有 Gemini 步驟需要 |
+| `MAX_SINGLE_PASS_TOKENS` | `200000` | 標註輸入的 token 上限。超過就中止並顯示 token 數（不分批） |
 
 第一次執行會從 Hugging Face 下載模型並快取在 `~/.cache/huggingface`：`large-v3`（約 3 GB）、中文對齊模型 `jonatasgrosman/wav2vec2-large-xlsr-53-chinese-zh-cn`（約 1.2 GB）、pyannote 分離模型。下載的只有模型，音訊不會上傳；之後的執行可以離線。
 
@@ -94,10 +103,12 @@ uv run transcribe.py --from-raw output/raw/interview.segments.json
 ```
 output/raw/<檔名>.segments.json   # 正式輸出，供後續步驟使用
 output/raw/<檔名>.txt             # 方便閱讀的檢視版，不會被讀回
-output/cleaned/<檔名>_qa.md       # Gemini 問答稿（沒加 --no-llm 時）
+<--out>/YYYY-MM-DD-<公司>-<職稱>.md   # 問答稿（沒加 --no-llm 時；預設 output/cleaned/）
 ```
 
-同一個錄音重跑會覆寫同名檔案。
+`segments.json` 與檢視版 `.txt` 重跑同一個錄音會覆寫；問答稿不會（見 `--out`）。
+
+問答稿的 frontmatter：`date`、`company`、`role`、`round`、`duration`、`source_audio`（只有檔名；用 `--from-raw` 時為逐字稿檔名去掉 `.segments.json`，不含副檔名）、`asr_fixes`（只有 `--fix-asr` 時）。內文為 `### Q3 題目摘要 \`t=MM:SS\``，之後是 `**面試官**：…` / `**我**：…`。
 
 `segments.json` 是一個 list，每段：
 
