@@ -50,6 +50,10 @@ DEFAULT_DIARIZE_MODEL = "pyannote/speaker-diarization-community-1"
 DIARIZE_EXTRA_REPOS = {"pyannote/speaker-diarization-3.1": ("pyannote/segmentation-3.0",)}
 
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+# Step B (advice) uses a stronger model. Unverified from CI: override with
+# GEMINI_ADVICE_MODEL if the API rejects this ID.
+DEFAULT_ADVICE_MODEL = "gemini-3.8-pro"
+DEFAULT_ADVICE_THINKING = "high"
 # Step A is label-only (small JSON out), so only the *input* size matters. There
 # is no chunking: over this limit we abort with the token count.
 MAX_SINGLE_PASS_TOKENS = int(os.environ.get("MAX_SINGLE_PASS_TOKENS", 200_000))
@@ -109,6 +113,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--date", type=date.fromisoformat, metavar="YYYY-MM-DD", help="面試日期")
     parser.add_argument(
+        "--advise", action="store_true",
+        help="問答稿寫完後接著跑 Step B，產生面試建議筆記（用同一份 JD；失敗時問答稿仍保留）",
+    )
+    parser.add_argument(
         "--speakers", type=_positive_int, metavar="N",
         help="說話者人數（預設由 pyannote 自行判斷）",
     )
@@ -121,6 +129,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     if args.no_llm and (args.out or args.swap or args.fix_asr):
         parser.error("--out / --swap / --fix-asr 屬於 LLM 步驟，不能搭配 --no-llm")
+    if args.advise and args.no_llm:
+        parser.error("--advise 屬於 LLM 步驟，不能搭配 --no-llm")
     if args.from_raw and args.no_llm:
         parser.error("--no-llm 與 --from-raw 不能同時使用（兩者都沒有事可做）")
     if args.from_raw and args.audio:
@@ -513,8 +523,13 @@ def load_segments(path: Path) -> list[Segment]:
 # --- Interactive input ------------------------------------------------------
 
 
-def prompt_meta(default_date: date) -> InterviewMeta:
-    """Press Enter, then fill company/round/date and paste the JD in $EDITOR."""
+def prompt_meta(
+    default_date: date, company: str = "", role: str = "", round_: str = "一面"
+) -> InterviewMeta:
+    """Press Enter, then fill company/round/date and paste the JD in $EDITOR.
+
+    company/role/round_ prefill the form (Step B pre-fills them from the Q&A note).
+    """
     editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or next(
         (e for e in ("nano", "vim", "vi") if shutil.which(e)), None
     )
@@ -526,9 +541,9 @@ def prompt_meta(default_date: date) -> InterviewMeta:
     ) as f:
         f.write(
             "# 填寫公司、職稱、輪次、日期，並把 JD 貼在分隔線之後；存檔並關閉編輯器即可繼續。\n"
-            "公司：\n"
-            "職稱：\n"
-            "輪次：一面\n"
+            f"公司：{company}\n"
+            f"職稱：{role}\n"
+            f"輪次：{round_}\n"
             f"日期：{default_date.isoformat()}\n"
             f"{JD_MARKER}\n"
         )
@@ -582,7 +597,7 @@ class LlmResult:
 
 
 _client = None
-_model_reported = False
+_models_reported: set[str] = set()
 
 
 def _gemini_model() -> str:
@@ -598,9 +613,10 @@ def _get_client():
     return _client
 
 
-def call_llm(system: str, user: str, thinking_level: str, schema=None) -> LlmResult:
-    """The only place that touches the Gemini SDK."""
-    global _model_reported
+def call_llm(
+    system: str, user: str, thinking_level: str, schema=None, model: str | None = None
+) -> LlmResult:
+    """The only place that touches the Gemini SDK. model=None means Step A's model."""
     from google.genai import types
 
     # No temperature/top_p/top_k/candidate_count: gemini-3.8-flash rejects them.
@@ -613,19 +629,22 @@ def call_llm(system: str, user: str, thinking_level: str, schema=None) -> LlmRes
         config.response_schema = schema
 
     response = _get_client().models.generate_content(
-        model=_gemini_model(), contents=user, config=config
+        model=model or _gemini_model(), contents=user, config=config
     )
-    if not _model_reported:
-        print(f"實際回應模型: {response.model_version or _gemini_model()}")
-        _model_reported = True
+    reported = response.model_version or model or _gemini_model()
+    if reported not in _models_reported:
+        print(f"實際回應模型: {reported}")
+        _models_reported.add(reported)
 
     candidate = response.candidates[0] if response.candidates else None
     truncated = candidate is not None and candidate.finish_reason == types.FinishReason.MAX_TOKENS
     return LlmResult(text=response.text or "", truncated=truncated)
 
 
-def count_llm_tokens(text: str) -> int:
-    return _get_client().models.count_tokens(model=_gemini_model(), contents=text).total_tokens
+def count_llm_tokens(text: str, model: str | None = None) -> int:
+    return (
+        _get_client().models.count_tokens(model=model or _gemini_model(), contents=text).total_tokens
+    )
 
 
 # --- Step A: label-only Q&A assembly ------------------------------------------
@@ -1076,11 +1095,21 @@ def build_frontmatter(
     return "\n".join(lines + ["---"])
 
 
-def output_path(meta: InterviewMeta, out_dir: Path) -> Path:
-    def safe(s: str) -> str:
-        return UNSAFE_FILENAME_RE.sub("-", s).strip("-.") or "unknown"
+def safe_name(s: str) -> str:
+    """Filename-safe component (shared by the Q&A and advice note names)."""
+    return UNSAFE_FILENAME_RE.sub("-", s).strip("-.") or "unknown"
 
-    return out_dir / f"{meta.date.isoformat()}-{safe(meta.company)}-{safe(meta.role)}.md"
+
+def _note_stem(meta: InterviewMeta) -> str:
+    return f"{meta.date.isoformat()}-{safe_name(meta.company)}-{safe_name(meta.role)}"
+
+
+def output_path(meta: InterviewMeta, out_dir: Path) -> Path:
+    return out_dir / f"{_note_stem(meta)}.md"
+
+
+def advice_path(meta: InterviewMeta, out_dir: Path) -> Path:
+    return out_dir / f"{_note_stem(meta)}-advice.md"
 
 
 def check_not_exists(path: Path) -> None:
@@ -1111,10 +1140,205 @@ def make_note(
     return build_frontmatter(meta, segments, source_audio, asr_count) + "\n\n" + body + "\n"
 
 
+# --- Step B: interview advice note --------------------------------------------
+# One free-form Gemini call over the Q&A note + JD. Code owns the frontmatter and
+# the wikilink; the model only writes the body, which must contain ADVICE_HEADINGS.
+
+ADVICE_HEADINGS = ("總評", "逐題評估", "說話習慣觀察", "對照 JD 的缺口", "後續準備清單")
+UNVERIFIED_HEADING = "未驗證引文"
+QUOTE_RE = re.compile(r"「([^」\n]+)」")
+FRONTMATTER_LINE_RE = re.compile(r"^([A-Za-z_][\w-]*):\s*(.*)$")
+
+
+class AdviceError(RuntimeError):
+    pass
+
+
+def advice_model() -> str:
+    return os.environ.get("GEMINI_ADVICE_MODEL") or DEFAULT_ADVICE_MODEL
+
+
+def advice_thinking() -> str:
+    return os.environ.get("GEMINI_ADVICE_THINKING") or DEFAULT_ADVICE_THINKING
+
+
+def parse_qa_note(text: str) -> tuple[dict[str, str], str]:
+    """Split a Step A note into (flat frontmatter dict, body). Only `key: value` lines."""
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        raise AdviceError("問答稿沒有 frontmatter（開頭需為 ---）。這是 Step A 產生的檔案嗎？")
+    try:
+        end = next(i for i in range(1, len(lines)) if lines[i].strip() == "---")
+    except StopIteration:
+        raise AdviceError("問答稿的 frontmatter 沒有結尾的 ---。") from None
+    fm: dict[str, str] = {}
+    for line in lines[1:end]:
+        m = FRONTMATTER_LINE_RE.match(line)
+        if not m:
+            continue
+        value = m.group(2).strip()
+        if value.startswith('"'):
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError:
+                pass
+        fm[m.group(1)] = value
+    missing = [k for k in ("date", "company", "role") if not fm.get(k)]
+    if missing:
+        raise AdviceError(f"問答稿 frontmatter 缺少欄位: {', '.join(missing)}")
+    return fm, "\n".join(lines[end + 1:]).strip()
+
+
+def meta_from_frontmatter(fm: dict[str, str], jd: str = "") -> InterviewMeta:
+    try:
+        d = date.fromisoformat(fm["date"])
+    except ValueError:
+        raise AdviceError(f"問答稿 frontmatter 的 date 格式需為 YYYY-MM-DD: {fm['date']}") from None
+    return InterviewMeta(fm["company"], fm["role"], fm.get("round") or "一面", d, jd)
+
+
+def _no_ws(text: str) -> str:
+    return re.sub(r"\s+", "", text)
+
+
+def unverified_quotes(advice: str, transcript_body: str) -> list[str]:
+    """「…」 quotes in the advice that don't appear in the transcript (whitespace-insensitive)."""
+    haystack = _no_ws(transcript_body)
+    seen: list[str] = []
+    for q in QUOTE_RE.findall(advice):
+        if _no_ws(q) not in haystack and q not in seen:
+            seen.append(q)
+    return seen
+
+
+def validate_advice(text: str) -> None:
+    present = {m.group(1).strip() for m in re.finditer(r"^##\s+(.+?)\s*$", text, re.M)}
+    missing = [h for h in ADVICE_HEADINGS if h not in present]
+    if missing:
+        raise AdviceError(f"LLM 輸出缺少必要章節: {'、'.join(missing)}")
+
+
+def build_advice_frontmatter(
+    meta: InterviewMeta, qa_stem: str, model: str, jd_source: str, source_audio: str | None
+) -> str:
+    q = lambda v: json.dumps(v, ensure_ascii=False)  # noqa: E731
+    lines = [
+        "---",
+        f"date: {meta.date.isoformat()}",
+        f"company: {q(meta.company)}",
+        f"role: {q(meta.role)}",
+        f"round: {q(meta.round)}",
+        "type: interview-advice",
+        f"transcript: {q(f'[[{qa_stem}]]')}",
+        f"model: {q(model)}",
+        f"jd_source: {q(jd_source)}",
+    ]
+    if source_audio:
+        lines.append(f"source_audio: {q(source_audio)}")
+    return "\n".join(lines + ["---"])
+
+
+def make_advice(note_text: str, jd: str, jd_source: str, qa_stem: str) -> str:
+    """Full advice note text. Raises AdviceError; writes nothing."""
+    fm, body = parse_qa_note(note_text)
+    meta = meta_from_frontmatter(fm, jd)
+    if not jd.strip():
+        raise AdviceError("JD 是空的。")
+    model = advice_model()
+    system = (PROMPTS_DIR / "advice.md").read_text(encoding="utf-8")
+    user = f"# 問答稿\n\n{note_text.strip()}\n\n# JD\n\n{jd.strip()}\n"
+    tokens = count_llm_tokens(system + user, model=model)
+    print(f"Step B 輸入約 {tokens} tokens（上限 {MAX_SINGLE_PASS_TOKENS}），模型 {model}")
+    if tokens > MAX_SINGLE_PASS_TOKENS:
+        raise AdviceError(
+            f"問答稿太長：約 {tokens} tokens，超過單次上限 {MAX_SINGLE_PASS_TOKENS}"
+            "（不分批；可調高 MAX_SINGLE_PASS_TOKENS）。"
+        )
+    try:
+        result = call_llm(system, user, thinking_level=advice_thinking(), model=model)
+    except Exception as e:  # SDK errors; only model-rejection gets a tailored hint
+        if getattr(e, "code", None) in (400, 404):
+            raise AdviceError(
+                f"Gemini API 拒絕模型 {model!r}（{e}）。請設定環境變數 GEMINI_ADVICE_MODEL 為可用的模型 ID。"
+            ) from e
+        raise
+    if result.truncated:
+        raise AdviceError("LLM 輸出被截斷，已中止。")
+    advice = result.text.strip()
+    validate_advice(advice)
+
+    unverified = unverified_quotes(advice, body)
+    if unverified:
+        print(f"注意：{len(unverified)} 句引文在逐字稿中找不到，已附在「{UNVERIFIED_HEADING}」。")
+        advice += f"\n\n## {UNVERIFIED_HEADING}\n\n以下引文在問答稿中找不到對應原文，請自行核對：\n\n"
+        advice += "\n".join(f"- 「{q}」" for q in unverified)
+    head = build_advice_frontmatter(meta, qa_stem, model, jd_source, fm.get("source_audio"))
+    return f"{head}\n\n原始問答稿：[[{qa_stem}]]\n\n{advice}\n"
+
+
+def write_advice(note_text: str, jd: str, jd_source: str, qa_path: Path, out_dir: Path) -> Path:
+    """make_advice + atomic write next to the Q&A note (or in out_dir)."""
+    fm, _ = parse_qa_note(note_text)
+    out_path = advice_path(meta_from_frontmatter(fm), out_dir)
+    check_not_exists(out_path)
+    text = make_advice(note_text, jd, jd_source, qa_path.stem)
+    check_not_exists(out_path)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _atomic_write(out_path, text)
+    return out_path
+
+
+def parse_advise_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="transcribe.py advise",
+        description="Step B：讀 Step A 的問答稿 + JD，用較強的 Gemini 模型產生面試建議筆記。",
+        epilog=f"模型由 GEMINI_ADVICE_MODEL 設定（預設 {DEFAULT_ADVICE_MODEL}），"
+        f"thinking 由 GEMINI_ADVICE_THINKING 設定（預設 {DEFAULT_ADVICE_THINKING}）。",
+    )
+    parser.add_argument("qa", type=Path, metavar="QA_MD", help="Step A 產生的問答稿 .md")
+    parser.add_argument("--jd", type=Path, metavar="FILE", help="JD 純文字檔（不給就開編輯器貼上）")
+    parser.add_argument(
+        "--out", type=Path, metavar="DIR", help="輸出資料夾（預設與問答稿同一個資料夾）"
+    )
+    args = parser.parse_args(argv)
+    if not args.qa.is_file():
+        parser.error(f"找不到問答稿: {args.qa}")
+    if args.jd and not args.jd.is_file():
+        parser.error(f"找不到 JD 檔: {args.jd}")
+    return args
+
+
+def advise_main(argv: list[str] | None = None) -> None:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    args = parse_advise_args(argv)
+    if not os.environ.get("GEMINI_API_KEY"):
+        sys.exit("缺少 GEMINI_API_KEY（可寫在 .env，範例見 env.example）。")
+    note_text = args.qa.read_text(encoding="utf-8")
+    try:
+        fm, _ = parse_qa_note(note_text)
+        meta = meta_from_frontmatter(fm)
+        out_dir = args.out or args.qa.parent
+        check_not_exists(advice_path(meta, out_dir))  # fail before asking for the JD
+        if args.jd:
+            jd, jd_source = args.jd.read_text(encoding="utf-8").strip(), "file"
+        else:
+            jd = prompt_meta(meta.date, meta.company, meta.role, meta.round).jd
+            jd_source = "pasted"
+        print("注意：問答稿與 JD 將送至 Google Gemini API。")
+        out_path = write_advice(note_text, jd, jd_source, args.qa, out_dir)
+    except AdviceError as e:
+        sys.exit(f"已中止，未寫入任何檔案: {e}")
+    print(f"已輸出: {out_path}")
+
+
 # --- main -------------------------------------------------------------------
 
 
 def main() -> None:
+    if sys.argv[1:2] == ["advise"]:
+        return advise_main(sys.argv[2:])
     from dotenv import load_dotenv
 
     load_dotenv()
@@ -1144,6 +1368,8 @@ def main() -> None:
         meta = prompt_meta(args.date or default_date)
         out_path = output_path(meta, out_dir)
         check_not_exists(out_path)  # fail before STT / LLM spend
+        if args.advise:
+            check_not_exists(advice_path(meta, out_dir))
 
     if args.from_raw:
         raw_path = args.from_raw
@@ -1174,6 +1400,17 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     _atomic_write(out_path, note)
     print(f"已輸出: {out_path}")
+
+    if args.advise:
+        rerun = f"uv run transcribe.py advise {shlex.quote(str(out_path))}"
+        if args.out:
+            rerun += f" --out {shlex.quote(str(args.out))}"
+        try:
+            advice_out = write_advice(note, meta.jd, "step-a", out_path, out_dir)
+        except (Exception, SystemExit) as e:
+            reason = e.code if isinstance(e, SystemExit) else e
+            sys.exit(f"問答稿已寫入，但 Step B 失敗: {reason}\n可稍後重跑（會再詢問 JD，或加 --jd FILE）:\n  {rerun}")
+        print(f"已輸出: {advice_out}")
 
 
 if __name__ == "__main__":
