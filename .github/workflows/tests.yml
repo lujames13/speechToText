@@ -1,0 +1,24 @@
+name: tests
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv lock --check
+      - run: >-
+          uv run --isolated --no-project --python 3.12
+          --with pytest==9.2.0
+          --with opencc-python-reimplemented==0.1.7
+          --with huggingface-hub==0.36.2
+          pytest -q
