@@ -108,7 +108,7 @@ output/raw/<檔名>.txt             # 方便閱讀的檢視版，不會被讀回
 
 `segments.json` 與檢視版 `.txt` 重跑同一個錄音會覆寫；問答稿不會（見 `--out`）。
 
-問答稿的 frontmatter：`date`、`company`、`role`、`round`、`duration`、`source_audio`（只有檔名；用 `--from-raw` 時為逐字稿檔名去掉 `.segments.json`，不含副檔名）、`asr_fixes`（只有 `--fix-asr` 時）。內文為 `### Q3 題目摘要 \`t=MM:SS\``，之後是 `**面試官**：…` / `**我**：…`。
+問答稿的 frontmatter：`date`、`company`、`role`、`round`、`duration`、`source_audio`（只有檔名；用 `--from-raw` 時為逐字稿檔名去掉 `.segments.json`，不含副檔名）、`asr_fixes`（只有 `--fix-asr` 時）。內文為 `### Q3 題目摘要 ` + `` `t=MM:SS` ``，之後是 `**面試官**：…` / `**我**：…`。
 
 `segments.json` 是一個 list，每段：
 
