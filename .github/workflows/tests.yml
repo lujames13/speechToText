@@ -21,4 +21,5 @@ jobs:
           --with pytest==9.2.0
           --with opencc-python-reimplemented==0.1.7
           --with huggingface-hub==0.36.2
+          --with python-dotenv==1.2.4
           pytest -q
