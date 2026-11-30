@@ -44,7 +44,7 @@ pyannote 的說話者分離模型是 gated model，要先同意使用條款並�
 4. 複製範例檔並填入 token：
 
    ```bash
-   cp .env.example .env
+   cp env.example .env
    ```
 
    編輯 `.env`，填入 `HF_TOKEN=hf_...`（要用 Gemini 整理問答時，也填 `GEMINI_API_KEY`）。`.env` 已被 git 忽略。

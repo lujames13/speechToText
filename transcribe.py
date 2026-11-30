@@ -715,10 +715,10 @@ def main() -> None:
     use_llm = not args.no_llm
 
     if use_llm and not os.environ.get("GEMINI_API_KEY"):
-        sys.exit("缺少 GEMINI_API_KEY（可寫在 .env，範例見 .env.example）。")
+        sys.exit("缺少 GEMINI_API_KEY（可寫在 .env，範例見 env.example）。")
     if args.audio and not args.no_diarize and not os.environ.get("HF_TOKEN"):
         sys.exit(
-            "缺少 HF_TOKEN（說話者分離需要；可寫在 .env，範例見 .env.example，"
+            "缺少 HF_TOKEN（說話者分離需要；可寫在 .env，範例見 env.example，"
             "申請方式見 README）。或加 --no-diarize 略過說話者分離。"
         )
     if args.audio and not args.no_diarize:
