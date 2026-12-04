@@ -2,10 +2,13 @@
 
 ## Overview
 `speechToText` transcribes interview recordings into Traditional Chinese text.
-`transcribe.py` reads `./records/*.mp3` and writes `./output/*.txt` using
-faster-whisper `large-v3` on CUDA (RTX 4070, WSL2; CUDA libs come from the
-pip `nvidia-*-cu12` wheels, no system toolkit). Python 3.12, managed with `uv`
-(`uv run transcribe.py`, `uv add <pkg>`; never edit `uv.lock` by hand).
+`transcribe.py` runs WhisperX (`large-v3` on CUDA; RTX 4070, WSL2; CUDA libs
+come from the pip `nvidia-*-cu12` wheels, no system toolkit) and writes
+`output/raw/<stem>.segments.json`. Step A (`--from-raw`) asks Gemini only for
+Q&A labels, then assembles a verbatim Interviews note (typically into a vault
+`Interviews/` folder). Step B (`advise`) writes a Gemini interview-advice note
+from that Q&A plus a JD. Python 3.12, managed with `uv` (`uv run transcribe.py`,
+`uv add <pkg>`; never edit `uv.lock` by hand).
 
 The CI runner has no GPU. Anything that needs CUDA or real audio is a check
 for James to run on his machine: list it in your report, don't fake it.
