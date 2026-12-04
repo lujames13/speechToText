@@ -98,6 +98,36 @@ Gemini 只負責**標註**（每個說話者的角色、每題的段落範圍，
 
 第一次執行會從 Hugging Face 下載模型並快取在 `~/.cache/huggingface`：`large-v3`（約 3 GB）、中文對齊模型 `jonatasgrosman/wav2vec2-large-xlsr-53-chinese-zh-cn`（約 1.2 GB）、pyannote 分離模型。下載的只有模型，音訊不會上傳；之後的執行可以離線。
 
+## Step B：面試建議筆記
+
+讀 Step A 的問答稿 + JD，用較強的 Gemini 模型產生建議筆記（逐題評估、說話習慣、對照 JD 的缺口、後續準備清單）。
+
+```bash
+# 單獨執行：JD 來自檔案
+uv run transcribe.py advise ~/vault/Interviews/2026-01-02-Acme-Backend-Engineer.md --jd jd.txt
+
+# 不給 --jd：開編輯器（公司、職稱、輪次、日期已從問答稿帶入），只要貼上 JD
+uv run transcribe.py advise ~/vault/Interviews/2026-01-02-Acme-Backend-Engineer.md
+
+# 接在 Step A 後面（沿用剛填的 JD，不再詢問）
+uv run transcribe.py --from-raw output/raw/interview.segments.json --out ~/vault/Interviews --advise
+```
+
+- 輸出 `YYYY-MM-DD-<公司>-<職稱>-advice.md`，預設與問答稿同資料夾（`--out` 可改）；同名檔案不會覆寫。檔名規則與問答稿相同。
+- Step A 不會把 JD 存進問答稿，Step B 也**不會**在磁碟上另存 JD。
+- frontmatter：`date`、`company`、`role`、`round`、`type: interview-advice`、`transcript`（`"[[問答稿檔名]]"` wikilink）、`model`、`jd_source`（`file` / `pasted` / `step-a`）、`source_audio`。
+- 內文必須含 `總評`、`逐題評估`、`說話習慣觀察`、`對照 JD 的缺口`、`後續準備清單` 五個 `##` 章節，缺任何一個就中止、不寫檔。章節清單在 `transcribe.py` 的 `ADVICE_HEADINGS`，`prompts/advice.md` 與測試都會對照它。
+- 引文檢查：建議中以「」引用的句子會與問答稿比對（忽略空白）；找不到的會附在最後的 `## 未驗證引文`，不會被刪除。
+- `--advise` 時若 Step B 失敗，問答稿仍保留，程式以非 0 結束並印出可直接重跑的 `advise` 指令。
+- 逐字稿與 JD 會送至 Google Gemini API。
+
+| 環境變數 | 預設 | 說明 |
+| --- | --- | --- |
+| `GEMINI_ADVICE_MODEL` | `gemini-3.8-pro` | Step B 模型。若 API 拒絕這個 ID，錯誤訊息會指向這個變數 |
+| `GEMINI_ADVICE_THINKING` | `high` | Step B 的 thinking level |
+
+手動試跑可用虛構的範例：`tests/fixtures/acme_backend_qa.md` + `tests/fixtures/acme_backend_jd.txt`。
+
 ## 輸出
 
 ```
